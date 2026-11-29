@@ -1,5 +1,7 @@
 """Read labelled job-alert emails and deliver a daily candidate shortlist."""
 import argparse
+import base64
+import binascii
 import imaplib
 import json
 import os
@@ -19,7 +21,7 @@ from lxml import html
 from jobs import ROOT, UTC, matches, settings
 
 SOURCES = {"LinkedIn": ("linkedin.com",), "Indeed": ("indeed.com", "indeedmail.com"),
-           "PNet": ("pnet.co.za",)}
+           "PNet": ("pnet.co.za",), "beBee": ("bebee.com",)}
 
 
 def belongs(host, domains):
@@ -55,6 +57,46 @@ def vacancy(url, source):
     return None
 
 
+def bebee_url(href):
+    """Extract only a public beBee vacancy URL from an email click wrapper."""
+    try:
+        dest = urlsplit(href)
+        if dest.scheme != "https" or dest.netloc not in ("bebee.com", "www.bebee.com"):
+            return None
+        if dest.path.startswith("/api/t/c/"):
+            token = dest.path.removeprefix("/api/t/c/")
+            if not re.fullmatch(r"[A-Za-z0-9_=-]{1,16384}", token):
+                return None
+            payload = json.loads(base64.urlsafe_b64decode(token + "==="))
+            if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
+                return None
+            dest = urlsplit(payload["url"])
+        if (dest.scheme == "https" and dest.netloc in ("bebee.com", "www.bebee.com")
+                and re.fullmatch(r"/za/jobs/[A-Za-z0-9_-]+/?", dest.path)):
+            return "https://bebee.com" + dest.path.rstrip("/")
+    except (ValueError, binascii.Error, RecursionError):
+        pass
+    return None
+
+
+def bebee_card(link):
+    url = bebee_url(link.get("href"))
+    if not url:
+        return None
+    if link.text_content().strip().casefold() == "view role":
+        cards = link.xpath("ancestor::div[h2][1]")
+        if not cards or len(cards[0].xpath(".//a[@href]")) != 1:
+            return None
+        title = cards[0].xpath("string(h2)")
+        company = cards[0].xpath("string(p/strong)")
+        location = cards[0].xpath("string(p/span[@class='ch'])")
+    else:
+        title = link.xpath("string(.//*[@class='mt'])")
+        company = link.xpath("string(.//*[@class='mm']/text()[1])").strip().rstrip("·").strip()
+        location = link.xpath("string(.//*[@class='mlc'])")
+    return title.strip(), url, location.strip(), company.strip()
+
+
 def parse_alert(raw, cfg):
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     host = parseaddr(str(msg.get("From", "")))[1].lower().partition("@")[2]
@@ -71,6 +113,11 @@ def parse_alert(raw, cfg):
         doc = html.fromstring(body)
         entries = []
         for link in doc.xpath("//a[@href]"):
+            if source == "beBee":
+                card = bebee_card(link)
+                if card:
+                    entries.append(card)
+                continue
             url = vacancy(link.get("href"), source)
             title = " ".join(link.text_content().split())
             if not url or not matches(title, cfg["titles"]):
@@ -86,7 +133,7 @@ def parse_alert(raw, cfg):
                 block = parent
                 if any(matches(" ".join(block.itertext()), [loc]) for loc in cfg["locations"]):
                     break
-            entries.append((title, url, " ".join(block.itertext())))
+            entries.append((title, url, " ".join(block.itertext()), ""))
     else:
         entries = []
         for block in re.split(r"\n\s*\n", body):
@@ -94,9 +141,9 @@ def parse_alert(raw, cfg):
             urls.discard(None)
             lines = [line.strip() for line in block.splitlines() if "https://" not in line]
             if len(urls) == 1 and lines:
-                entries.append((lines[0], urls.pop(), block))
+                entries.append((lines[0], urls.pop(), block, ""))
     found = {}
-    for title, url, evidence in entries:
+    for title, url, evidence, company in entries:
         if not matches(title, cfg["titles"]) or matches(title, cfg["exclude_titles"]):
             continue
         place = next((loc for loc in cfg["locations"] if matches(evidence, [loc])), None)
@@ -105,7 +152,7 @@ def parse_alert(raw, cfg):
                 ident = "pnet:" + re.search(r"(\d+)(?:-inline)?\.(?:aspx|html)$", url, re.I)[1]
             else:
                 ident = url
-            found[ident] = (ident, title, source, place, url)
+            found[ident] = (ident, title, source, place, url, company)
     return list(found.values())
 
 
@@ -137,9 +184,10 @@ def send(cfg, rows):
     msg = EmailMessage()
     msg["To"] = msg["From"] = cfg["sender"]
     msg["Subject"] = f"Job shortlist — {len(rows)} new matches"
-    msg.set_content("\n\n".join(f"{title} | {source}\nMatched title and location: {loc}\n"
+    msg.set_content("\n\n".join(f"{title}{company_label} | {source}\nMatched title and location: {loc}\n"
                                f"Alert received: {received[:10]}\n{url}"
-                               for _, title, source, loc, url, received in rows))
+                               for _, title, source, loc, url, received, company in rows
+                               for company_label in [f" at {company}" if company else ""]))
     with smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], timeout=30,
                           context=ssl.create_default_context()) as mail:
         mail.login(os.environ.get("JOB_SMTP_USER") or cfg["sender"], os.environ["JOB_SMTP_PASSWORD"])
@@ -152,6 +200,10 @@ def digest(cfg, db, messages, now, deliver=False):
                                          url TEXT,received TEXT,day TEXT);
         CREATE TABLE IF NOT EXISTS batches(day TEXT PRIMARY KEY,status TEXT);
     """)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if "company" not in {r[1] for r in db.execute("PRAGMA table_info(leads)")} :
+            db.execute("ALTER TABLE leads ADD COLUMN company TEXT DEFAULT ''")
     days = now.astimezone().date().isoformat()
     cutoff = (now - timedelta(hours=cfg["max_age_hours"])).isoformat()
     count = 0
@@ -159,14 +211,14 @@ def digest(cfg, db, messages, now, deliver=False):
         for received, raw in messages:
             count += 1
             for row in parse_alert(raw, cfg):
-                db.execute("INSERT OR IGNORE INTO leads VALUES(?,?,?,?,?,?,NULL)",
+                db.execute("INSERT OR IGNORE INTO leads(id,title,source,location,url,company,received) VALUES(?,?,?,?,?,?,?)",
                            (*row, received.astimezone(UTC).isoformat()))
     with db:
         db.execute("BEGIN IMMEDIATE")
-        rows = db.execute("SELECT id,title,source,location,url,received FROM leads WHERE day IS NULL "
-                          "AND received>=? ORDER BY received DESC,id LIMIT 5", (cutoff,)).fetchall()
+        rows = db.execute("SELECT id,title,source,location,url,received,company FROM leads WHERE day IS NULL "
+                          "AND received>=? ORDER BY received DESC,rowid LIMIT 5", (cutoff,)).fetchall()
         batch = db.execute("SELECT status FROM batches WHERE day=?", (days,)).fetchone()
-        result = {"alerts_read": count, "shortlist": [dict(zip(("title","source","location","url","alert_received"), r[1:])) for r in rows]}
+        result = {"alerts_read": count, "shortlist": [dict(zip(("title","source","location","url","alert_received","company"), r[1:])) for r in rows]}
         if not deliver or not rows or batch:
             return dict(result, status=batch[0] if batch else "preview" if not deliver else "no matches")
         db.execute("INSERT INTO batches VALUES(?,?)", (days,"check Gmail Sent before retry"))
