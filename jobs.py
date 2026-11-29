@@ -183,6 +183,13 @@ def application_history() -> list[dict]:
         return [dict(r) for r in db.execute("SELECT * FROM applications ORDER BY started DESC LIMIT 100")]
 
 
+@MCP.tool()
+def preview_job_alerts() -> dict:
+    """Read labelled candidate alerts and preview the next shortlist."""
+    from alert_digest import run
+    return run()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["server", "preview", "apply", "history"], default="server", nargs="?")

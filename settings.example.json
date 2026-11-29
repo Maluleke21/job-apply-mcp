@@ -45,5 +45,7 @@
   "sender": "",
   "smtp_host": "",
   "smtp_port": 465,
-  "workday_enabled": false
+  "workday_enabled": false,
+  "alert_digest_enabled": false,
+  "alert_label": "Job Alerts"
 }

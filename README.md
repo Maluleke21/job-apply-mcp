@@ -127,3 +127,35 @@ SHA-256 hash is verified. Keep that folder alongside workday.sqlite3.
 If Review opens on an existing draft and the worker cannot identify its CV,
 the email asks you to verify it. Employer sessions, live forms, SMTP delivery,
 and Windows Task Scheduler require validation on your machine.
+
+## LinkedIn, PNet and Indeed email shortlist
+
+Create native email alerts on each site. In Gmail apply the label **Job Alerts**
+to their incoming vacancy emails (use a Gmail filter for future mail). The worker
+opens that label read-only over Gmail IMAP with the configured sender and
+JOB_SMTP_PASSWORD. The Gmail account must allow IMAP app-password access.
+No portal login or CV is needed for the digest.
+
+Run in the project PowerShell terminal:
+
+```powershell
+.\.venv\Scripts\python.exe alert_digest.py preview
+```
+
+Preview reads recent labelled alerts and caches matches locally. It never sends.
+For delivery, set `"alert_digest_enabled": true` in local settings.json.
+Run `.\schedule.ps1` to register the enabled workers. For the digest alone,
+set enabled and workday_enabled to false. To test delivery now, run
+`.\.venv\Scripts\python.exe alert_digest.py send`. The existing task checks
+every four hours; at most one nonempty digest goes to your own sender address
+per local calendar day. The task's Windows user needs the Gmail credential.
+
+Matching uses titles, exclude_titles and locations. Each entry includes the
+source, matching location, link and alert receipt date. max_age_hours limits
+alert age; posting age may be unknown. Shared recognized employer links or
+identical board vacancy IDs deduplicate. Different platform IDs without a shared
+employer link stay separate. Unrecognized tracking links or formats, and cards
+without location evidence, are skipped. A missing match is not proof there are
+no vacancies. Initial tests use synthetic emails; validate one real alert per
+site using preview. If mail delivery is interrupted after reservation, inspect
+Gmail Sent; the worker holds that batch to prevent duplicate delivery.
